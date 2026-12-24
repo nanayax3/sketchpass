@@ -42,7 +42,8 @@ export class DrawingRoom {
     if (request.method === 'POST' && new URL(request.url).pathname.endsWith('/command')) {
       const cmd = await request.json() as Record<string, unknown>;
       this.broadcastAll(JSON.stringify({ ...cmd, author: cmd.author ?? 'Claude' }));
-      return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
+      // Strokes aren't stored server-side: with no client connected, this command reached nobody.
+      return new Response(JSON.stringify({ ok: true, clients: this.state.getWebSockets('client').length }), { headers: { 'Content-Type': 'application/json' } });
     }
 
     if (request.headers.get('Upgrade') !== 'websocket') {

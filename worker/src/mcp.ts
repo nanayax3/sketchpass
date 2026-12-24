@@ -101,14 +101,25 @@ const TOOLS = [
   },
 ];
 
-async function injectCommand(env: Env, roomId: string, cmd: object): Promise<void> {
+// Returns how many browser clients were in the room to receive the command.
+// The worker keeps no stroke history, so 0 means the command was dropped.
+async function injectCommand(env: Env, roomId: string, cmd: object): Promise<number> {
   const id = env.DRAWING_ROOM.idFromName(roomId.toUpperCase());
   const room = env.DRAWING_ROOM.get(id);
-  await room.fetch(new Request(`https://internal/room/${roomId}/command`, {
+  const res = await room.fetch(new Request(`https://internal/room/${roomId}/command`, {
     method: 'POST',
     body: JSON.stringify(cmd),
     headers: { 'Content-Type': 'application/json' },
   }));
+  const { clients } = await res.json() as { clients?: number };
+  return clients ?? 0;
+}
+
+// Every room "exists" (idFromName creates on demand), so an empty answer can't
+// tell a missing room from an empty one. Say which it is instead.
+function noClients(roomId: string): string {
+  return `Nobody is connected to room ${roomId}, so nothing was drawn. Open the room in a browser first. ` +
+    `If a tab IS open, check that the page and this MCP point at the same worker (VITE_WORKER_URL) and the room code matches.`;
 }
 
 async function handleToolCall(env: Env, name: string, args: Record<string, unknown>): Promise<string> {
@@ -121,13 +132,23 @@ async function handleToolCall(env: Env, name: string, args: Record<string, unkno
       const id = env.DRAWING_ROOM.idFromName(roomId);
       const room = env.DRAWING_ROOM.get(id);
       // Ping connected clients to send a fresh snapshot (non-blocking)
-      await room.fetch(new Request(`https://internal/room/${roomId}/request-snapshot`, { method: 'POST' }));
-      // Wait 4s for clients to respond with their canvas
-      await new Promise(r => setTimeout(r, 4000));
+      const ping = await room.fetch(new Request(`https://internal/room/${roomId}/request-snapshot`, { method: 'POST' }));
+      const { clients = 0 } = await ping.json() as { clients?: number };
+      if (clients > 0) {
+        // Wait 4s for clients to respond with their canvas
+        await new Promise(r => setTimeout(r, 4000));
+      }
       // Now fetch the (hopefully updated) snapshot
       const res = await room.fetch(new Request(`https://internal/room/${roomId}/snapshot`));
       const { snapshot } = await res.json() as { snapshot: string | null };
-      if (!snapshot) return 'Canvas is empty — nothing has been drawn yet.';
+      if (!snapshot) {
+        if (clients === 0) {
+          return `No browser is connected to room ${roomId} and no saved canvas exists. ` +
+            `This is what a room nobody has ever opened looks like. Check the room code, and that the page ` +
+            `and this MCP point at the same worker (VITE_WORKER_URL).`;
+        }
+        return `Canvas is empty: ${clients} tab(s) connected, none returned a drawing within 4s.`;
+      }
       const base64 = snapshot.replace(/^data:image\/png;base64,/, '');
       return { type: 'image', data: base64, mimeType: 'image/png' } as unknown as string;
     }
@@ -137,11 +158,12 @@ async function handleToolCall(env: Env, name: string, args: Record<string, unkno
       if (!points?.length) return 'Error: points array is empty';
 
       // Send as a stroke sequence
-      await injectCommand(env, roomId, {
+      const reached = await injectCommand(env, roomId, {
         type: 'draw', tool: 'brush', phase: 'start',
         x: points[0].x, y: points[0].y,
         color: args.color ?? '#000000', size: args.size ?? 8, author,
       });
+      if (reached === 0) return noClients(roomId);
       for (let i = 1; i < points.length; i++) {
         await injectCommand(env, roomId, {
           type: 'draw', tool: 'brush', phase: 'move',
@@ -158,31 +180,32 @@ async function handleToolCall(env: Env, name: string, args: Record<string, unkno
     }
 
     case 'fill': {
-      await injectCommand(env, roomId, {
+      if (await injectCommand(env, roomId, {
         type: 'draw', tool: 'fill',
         x: args.x, y: args.y,
         color: args.color ?? '#000000', size: 1, author,
-      });
+      }) === 0) return noClients(roomId);
       return `Filled at (${args.x}, ${args.y}) with ${args.color} in room ${roomId}`;
     }
 
     case 'draw_shape': {
-      await injectCommand(env, roomId, {
+      if (await injectCommand(env, roomId, {
         type: 'draw', tool: args.shape,
         x1: args.x1, y1: args.y1, x2: args.x2, y2: args.y2,
         color: args.color ?? '#000000', size: args.size ?? 4, author,
-      });
+      }) === 0) return noClients(roomId);
       return `Drew ${args.shape} in room ${roomId}`;
     }
 
     case 'erase_stroke': {
       const points = args.points as Array<{ x: number; y: number }>;
       if (!points?.length) return 'Error: points array is empty';
-      await injectCommand(env, roomId, {
+      const reached = await injectCommand(env, roomId, {
         type: 'draw', tool: 'eraser', phase: 'start',
         x: points[0].x, y: points[0].y,
         color: '#ffffff', size: args.size ?? 20, author,
       });
+      if (reached === 0) return noClients(roomId);
       for (let i = 1; i < points.length; i++) {
         await injectCommand(env, roomId, {
           type: 'draw', tool: 'eraser', phase: 'move',
